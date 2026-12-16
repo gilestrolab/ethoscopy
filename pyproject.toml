@@ -1,6 +1,6 @@
 [project]
 name = "ethoscopy"
-version = "3.0.0"
+version = "3.0.1"
 description = "A Python toolkit to download and analyse data from the ethoscope platform."
 authors = [{name = "Lblackhurst29",email = "lblackhurst29@gmail.com"}]
 readme = "README.md"

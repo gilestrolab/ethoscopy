@@ -1,8 +1,23 @@
 # Changelog
 
-## Unreleased
+## 3.0.1 (2026-12-16)
+
+### Security
+- **Loading a `.db` recording could run code stored in it** (#13, CWE-95).
+  `load_ethoscope_metadata` and `load_ethoscope_light_schedule` passed the
+  `experimental_info`, `hardware_info` and `selected_options` strings of the METADATA
+  table to `eval()`. A recording prepared by someone else could therefore execute
+  arbitrary Python in the analyst's session. These strings are now parsed as data:
+  only literals and `OrderedDict(...)` are accepted, and anything else raises a
+  `ValueError` naming the database and the field. All versions up to 3.0.0 are
+  affected; upgrade before loading recordings you did not make yourself. Reported by
+  Dilanka Kaushal Hewage (r3vpwnx).
 
 ### Fixed
+- `load_ethoscope_metadata` raised `KeyError` and aborted the whole load when a
+  database had no `hardware_info` row (every recording up to about 2020), or no
+  `experimental_info` or `selected_options` row. An absent row now contributes no
+  columns.
 - `load_ethoscope_light_schedule` returned the recorded `lights_on`, a local clock
   time, as `reference_hour`, while `load_ethoscope` counts from the recording's start
   in UTC. In British Summer Time this put ZT0 an hour late. `reference_hour` is now
