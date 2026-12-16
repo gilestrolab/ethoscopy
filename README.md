@@ -66,6 +66,8 @@ df = pd.read_pickle('path/to/your/file.pkl')
 df = etho.behavpy(df, df.meta, check = True, canvas = 'plotly', palette = 'Set2')
 ```
 
+**Only unpickle files you trust.** A pickle (`.pkl` data, a saved HMM, the ROI cache) is a program, not a table: loading one runs whatever its author put in it. This is how pickle works and ethoscopy cannot make it safe. Raw ethoscope `.db` recordings are different: ethoscopy reads them as data only, so a recording from another lab or a public repository is safe to load.
+
 ## Setting ZT0 with `reference_hour`
 
 `load_ethoscope(reference_hour=...)` puts t = 0 at that hour of day in **UTC**, because

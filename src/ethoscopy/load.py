@@ -1,3 +1,4 @@
+import ast
 import errno
 import ftplib
 import io
@@ -5,12 +6,7 @@ import os
 import sqlite3
 import time
 import warnings
-
-# Reason: newer ethoscope firmwares serialize the "selected_options" METADATA
-# field with an ``OrderedDict([...])`` wrapper. ``get_meta`` below round-trips
-# that blob through ``eval``, which resolves ``OrderedDict`` from this module's
-# globals — so the import must stay even though no source line references it.
-from collections import OrderedDict  # noqa: F401
+from collections import OrderedDict
 from datetime import datetime
 from functools import partial
 from pathlib import Path, PurePath, PurePosixPath
@@ -1141,6 +1137,78 @@ def _schedule_utc_offsets(
     return [], "recorded"
 
 
+def _parse_metadata_repr(text, field="METADATA"):
+    """
+    Turn a repr'd Python value from a .db METADATA field back into data.
+
+    The ethoscope firmware stores ``experimental_info``, ``hardware_info`` and
+    ``selected_options`` as the ``repr()`` of a dict. They are text in a file
+    that may have come from anywhere, so they are parsed, never evaluated:
+    only literals and ``OrderedDict(...)`` (which newer firmwares wrap around
+    ``selected_options``) are understood.
+
+    Args:
+        text (str): The stored string.
+        field (str, optional): Name of the METADATA field, for the error message.
+            Default is "METADATA".
+
+    Returns:
+        object: The dict, list, tuple, set, OrderedDict or scalar the string describes.
+
+    Raises:
+        ValueError: If the string is not valid Python syntax, or contains anything
+            other than literals and OrderedDict calls (names, attribute access,
+            other calls, operators).
+    """
+
+    def refuse(node):
+        raise ValueError(
+            "{} holds something other than plain data ({}); refusing to read it".format(
+                field, ast.unparse(node)[:80]
+            )
+        )
+
+    def convert(node):
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Dict):
+            if any(k is None for k in node.keys):  # {**other}
+                refuse(node)
+            return {convert(k): convert(v) for k, v in zip(node.keys, node.values)}
+        if isinstance(node, ast.List):
+            return [convert(e) for e in node.elts]
+        if isinstance(node, ast.Tuple):
+            return tuple(convert(e) for e in node.elts)
+        if isinstance(node, ast.Set):
+            return {convert(e) for e in node.elts}
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            value = convert(node.operand)
+            if isinstance(value, bool) or not isinstance(value, (int, float, complex)):
+                refuse(node)
+            return -value if isinstance(node.op, ast.USub) else +value
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "OrderedDict"
+            and not node.keywords
+            and len(node.args) <= 1
+        ):
+            return OrderedDict(*(convert(a) for a in node.args))
+        refuse(node)
+
+    try:
+        tree = ast.parse(text, mode="eval")
+    except (SyntaxError, TypeError, ValueError, RecursionError, MemoryError) as e:
+        raise ValueError(
+            "{} is not a readable Python literal: {}".format(field, e)
+        ) from e
+    try:
+        return convert(tree.body)
+    except (TypeError, RecursionError) as e:
+        # Reason: an unhashable dict key or set member, or absurd nesting.
+        raise ValueError("{} could not be read as data: {}".format(field, e)) from e
+
+
 def load_ethoscope_light_schedule(metadata, progress=True, timezone=None):
     """
     Read each ethoscope's recorded light schedule and reduce it to usable terms.
@@ -1234,7 +1302,9 @@ def load_ethoscope_light_schedule(metadata, progress=True, timezone=None):
         info = {}
         if "experimental_info" in fields:
             try:
-                info = eval(fields["experimental_info"])
+                info = _parse_metadata_repr(
+                    fields["experimental_info"], "experimental_info"
+                )
             except Exception:
                 # Reason: experimental_info is a repr'd dict written by whatever
                 # firmware was running. A malformed one should cost this machine
@@ -1586,29 +1656,41 @@ def load_ethoscope_metadata(metadata, progress=True):
 
             mdf["date_time"] = pd.to_datetime(pd.to_numeric(mdf["date_time"]), unit="s")
 
-            d = eval(mdf["experimental_info"].iloc[0])
-            exi = d
+            # Reason: which METADATA rows exist depends on the firmware. Recordings
+            # up to about 2020 have no hardware_info row, and the earliest have
+            # neither experimental_info nor selected_options. A row that is absent
+            # contributes nothing; it must not abort the load of every database.
+            exi = {}
+            if "experimental_info" in mdf.columns:
+                exi = _parse_metadata_repr(
+                    mdf["experimental_info"].iloc[0], "experimental_info"
+                )
 
             # Reason: older ethoscope firmwares omit "partitions" and/or store
             # hardware_info without a nested "version" mapping. Tolerate both
             # so a single quirky database doesn't abort the whole load.
-            d = eval(mdf["hardware_info"].iloc[0])
-            d.pop("partitions", None)
-            try:
-                td = pd.DataFrame(d)
-                hdi = td.loc["version"].to_dict() if "version" in td.index else {}
-            except (ValueError, KeyError):
-                hdi = {}
+            hdi = {}
+            if "hardware_info" in mdf.columns:
+                d = _parse_metadata_repr(mdf["hardware_info"].iloc[0], "hardware_info")
+                d.pop("partitions", None)
+                try:
+                    td = pd.DataFrame(d)
+                    hdi = td.loc["version"].to_dict() if "version" in td.index else {}
+                except (ValueError, KeyError):
+                    hdi = {}
 
-            d = eval(
-                mdf["selected_options"]
-                .iloc[0]
-                .replace("<", "")
-                .replace(">", "")
-                .replace("class ", "")
-            )["interactor"]
-            kw = d.pop("kwargs")
-            kw["class"] = d["class"]
+            kw = {}
+            if "selected_options" in mdf.columns:
+                d = _parse_metadata_repr(
+                    mdf["selected_options"]
+                    .iloc[0]
+                    .replace("<", "")
+                    .replace(">", "")
+                    .replace("class ", ""),
+                    "selected_options",
+                )["interactor"]
+                kw = d.pop("kwargs")
+                kw["class"] = d["class"]
 
             # Reason: interactors such as sleep-deprivation store their active
             # time window under the kwarg "date_range". Surface it as
@@ -1651,7 +1733,11 @@ def load_ethoscope_metadata(metadata, progress=True):
         unit="db",
         disable=not progress,
     ):
-        row = get_meta(i)
+        try:
+            row = get_meta(i)
+        except ValueError as e:
+            # Reason: with hundreds of databases, say which one could not be read.
+            raise ValueError("{}: {}".format(i, e)) from e
         rows.append(row)
 
     return pd.DataFrame(rows).set_index("machine_id")
